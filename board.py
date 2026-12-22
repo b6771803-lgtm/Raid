@@ -1,19 +1,19 @@
-"""Показ общей партии обоим игрокам."""
+"""Показ общей партии всем игрокам."""
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery
 
 import matches
 
 
-async def show(bot: Bot, match: dict, render, actor: CallbackQuery | None = None):
+async def show(bot: Bot, match: dict, render, actor: CallbackQuery | None = None, quiet=()):
     """render(user_id) -> (text, keyboard).
 
-    Тому, кто нажал, сообщение обновляется на месте. Сопернику приходит новое,
-    чтобы он получил уведомление о ходе.
+    Тому, кто нажал, и игрокам из quiet сообщение обновляется на месте. Остальным приходит
+    новое, чтобы они получили уведомление о ходе.
     """
     messages = match["state"].setdefault("msg", {})
-    for user_id in (match["p1"], match["p2"]):
+    for user_id in match["state"].get("players") or (match["p1"], match["p2"]):
         if not user_id:
             continue
         text, markup = render(user_id)
@@ -23,6 +23,14 @@ async def show(bot: Bot, match: dict, render, actor: CallbackQuery | None = None
                 messages[str(user_id)] = actor.message.message_id
                 continue
             old = messages.get(str(user_id))
+            if old and user_id in quiet:
+                try:
+                    await bot.edit_message_text(text, chat_id=user_id, message_id=old,
+                                                reply_markup=markup, parse_mode="HTML")
+                    continue
+                except TelegramBadRequest as error:
+                    if "not modified" in str(error):
+                        continue
             if old:
                 try:
                     await bot.delete_message(user_id, old)
