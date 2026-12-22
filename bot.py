@@ -11,12 +11,15 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from economy import BANK_BUTTON, CASINO_BUTTON, init_economy, router as economy_router
 
 # ====================== НАСТРОЙКИ ======================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -27,7 +30,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
+# Апдейты одного игрока обрабатываются по очереди: двойные нажатия не тратят деньги дважды
+dp = Dispatcher(events_isolation=SimpleEventIsolation())
+dp.include_router(economy_router)
 last_action = {}
 
 # ====================== СОСТОЯНИЯ ======================
@@ -424,6 +429,7 @@ async def init_db():
             )
         """)
         await db.commit()
+        await init_economy(db)
 
         # Миграция — добавляем недостающие колонки (если база старая)
         columns_to_add = [
@@ -445,6 +451,7 @@ async def init_db():
             ("crystals", "INTEGER DEFAULT 8"),
             ("max_energy", "INTEGER DEFAULT 80"),
             ("energy", "INTEGER DEFAULT 80"),
+            ("bank", "INTEGER DEFAULT 0"),
         ]
 
         for col_name, col_type in columns_to_add:
@@ -584,6 +591,7 @@ def main_kb():
             [KeyboardButton(text="👑 Боссы"), KeyboardButton(text="🗡️ PvP")],
             [KeyboardButton(text="🏠 Дом"), KeyboardButton(text="🚗 Гараж")],
             [KeyboardButton(text="💼 Бизнес"), KeyboardButton(text="🛒 Магазин")],
+            [KeyboardButton(text=BANK_BUTTON), KeyboardButton(text=CASINO_BUTTON)],
             [KeyboardButton(text="💍 Семья"), KeyboardButton(text="🎒 Инвентарь")],
             [KeyboardButton(text="🗺️ Локации"), KeyboardButton(text="🎁 Ежедневка")],
             [KeyboardButton(text="🏆 Топ"), KeyboardButton(text="ℹ️ Помощь")],
@@ -602,6 +610,18 @@ def battle_kb():
     ])
 
 # ====================== ХЕНДЛЕРЫ ======================
+
+MENU_BUTTONS = {button.text for row in main_kb().keyboard for button in row}
+
+@dp.message.outer_middleware()
+async def menu_cancels_input(handler, message: Message, data: dict):
+    """Кнопка меню отменяет ожидание ввода (ID, суммы, ставки), но не бой."""
+    if message.text in MENU_BUTTONS:
+        raw_state = data.get("raw_state") or ""
+        if raw_state.startswith(("Form:", "Money:")):
+            await data["state"].set_state(None)
+            data["raw_state"] = None
+    return await handler(message, data)
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
@@ -677,7 +697,8 @@ async def profile(message: Message):
             f"Уровень: <b>{u.get('level', 1)}</b> ({u.get('exp', 0)}/{calc_exp(u.get('level', 1))} XP)\n"
             f"❤️ {u.get('hp', 0)}/{u.get('max_hp', 130)}   ⚡ {u.get('energy', 0)}/{u.get('max_energy', 80)}\n"
             f"⚔️ Атака: {atk}   🛡️ Защита: {defense}\n"
-            f"💰 {u.get('gold', 0)}   💎 {u.get('crystals', 0)}\n\n"
+            f"💰 {u.get('gold', 0)}   🏦 {u.get('bank') or 0}   💎 {u.get('crystals', 0)}\n"
+            f"🆔 <code>{u['user_id']}</code>\n\n"
             f"🔫 {w}\n🦺 {a}\n🏠 {h}\n🚗 {v}\n"
             f"💍 Пара: {partner}\n👶 Ребёнок: {child}{grown}\n\n"
             f"☠️ {u.get('kills', 0)} | 👑 {u.get('bosses_killed', 0)} | PvP: {u.get('pvp_wins', 0)}"
@@ -974,6 +995,7 @@ async def family_menu(message: Message):
         else:
             text += "\nДетей пока нет.\n"
             builder.button(text="🔞 Попытаться завести ребёнка", callback_data="try_child")
+        builder.button(text="💔 Развестись", callback_data="divorce_ask")
     else:
         text += "Ты пока не в браке.\nНажми кнопку и введи ID игрока."
         builder.button(text="💍 Сделать предложение", callback_data="start_marry")
@@ -1055,6 +1077,49 @@ async def decline_marry(callback: CallbackQuery):
     await callback.message.edit_text("Предложение отклонено.")
     await callback.answer()
 
+@dp.callback_query(F.data == "divorce_ask")
+async def divorce_ask(callback: CallbackQuery):
+    u = await get_user(callback.from_user.id)
+    if not u or not u.get("partner_id"):
+        return await callback.answer("Ты не в браке", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💔 Да, развестись", callback_data=f"divorce_yes_{u['partner_id']}")],
+        [InlineKeyboardButton(text="Отмена", callback_data="divorce_no")]
+    ])
+    warning = ""
+    if u.get("child_name") and not u.get("child_grown"):
+        warning = f"\n\nРебёнок {u['child_name']} ещё не вырос и пропадёт у обоих."
+    await callback.message.edit_text(f"Точно развестись?{warning}", reply_markup=kb)
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("divorce_yes_"))
+async def divorce_yes(callback: CallbackQuery):
+    me_id = callback.from_user.id
+    partner_id = int(callback.data.split("_")[2])
+    u = await get_user(me_id)
+    if not u or u.get("partner_id") != partner_id:
+        return await callback.answer("Этот брак уже расторгнут", show_alert=True)
+    async with aiosqlite.connect(DB_NAME) as db:
+        for uid, other in ((me_id, partner_id), (partner_id, me_id)):
+            # Невыросший ребёнок пропадает, выросший остаётся вместе с бонусом
+            await db.execute("""
+                UPDATE users SET child_name=NULL, child_age=0, child_hunger=100, child_exp=0
+                WHERE user_id=? AND partner_id=? AND COALESCE(child_grown, 0)=0
+            """, (uid, other))
+            await db.execute("UPDATE users SET partner_id=NULL WHERE user_id=? AND partner_id=?", (uid, other))
+        await db.commit()
+    await callback.message.edit_text("💔 Вы развелись.")
+    try:
+        await bot.send_message(partner_id, f"💔 {u.get('name')} разводится с тобой. Брак расторгнут.")
+    except:
+        pass
+    await callback.answer()
+
+@dp.callback_query(F.data == "divorce_no")
+async def divorce_no(callback: CallbackQuery):
+    await callback.message.edit_text("Развод отменён.")
+    await callback.answer()
+
 @dp.callback_query(F.data == "try_child")
 async def try_child(callback: CallbackQuery):
     u = await get_user(callback.from_user.id)
@@ -1062,6 +1127,9 @@ async def try_child(callback: CallbackQuery):
         return await callback.answer("Сначала поженитесь", show_alert=True)
     if u.get("child_name"):
         return await callback.answer("У вас уже есть ребёнок", show_alert=True)
+    partner = await get_user(u["partner_id"])
+    if partner and partner.get("child_name"):
+        return await callback.answer("У супруга уже есть ребёнок", show_alert=True)
 
     if u.get("last_sex"):
         try:
@@ -1463,7 +1531,9 @@ async def help_cmd(message: Message):
         "• 💼 Бизнес (пассивный доход)\n"
         "• 🛒 Магазин по разделам\n"
         "• 🗡️ PvP\n"
-        "• 💍 Семья + ребёнок\n\n"
+        "• 💍 Семья + ребёнок, развод\n"
+        "• 🏦 Банк: депозит, снятие, переводы\n"
+        "• 🎰 Казино: рулетка и мины\n\n"
         f"Рефка:\n<code>https://t.me/{me.username}?start={message.from_user.id}</code>"
     )
     await message.answer(text, parse_mode="HTML")
