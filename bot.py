@@ -19,7 +19,11 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import pvp
+from durak import router as durak_router
 from economy import BANK_BUTTON, CASINO_BUTTON, init_economy, router as economy_router
+from games import router as games_router
+from matches import init_matches
 
 # ====================== НАСТРОЙКИ ======================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -32,7 +36,7 @@ logger = logging.getLogger(__name__)
 bot = Bot(token=BOT_TOKEN)
 # Апдейты одного игрока обрабатываются по очереди: двойные нажатия не тратят деньги дважды
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
-dp.include_router(economy_router)
+dp.include_routers(economy_router, games_router, durak_router, pvp.router)
 last_action = {}
 
 # ====================== СОСТОЯНИЯ ======================
@@ -41,7 +45,6 @@ class BattleState(StatesGroup):
 
 class Form(StatesGroup):
     marry_id = State()
-    pvp_id = State()
 
 
 # ====================== ДАННЫЕ ======================
@@ -430,6 +433,7 @@ async def init_db():
         """)
         await db.commit()
         await init_economy(db)
+        await init_matches(db)
 
         # Миграция — добавляем недостающие колонки (если база старая)
         columns_to_add = [
@@ -582,6 +586,8 @@ def get_player_defense(u: dict) -> int:
         armor_def = SHOP[u["armor"]].get("def", 0)
     return base + armor_def
 
+pvp.game.update(get_user=get_user, attack=get_player_attack, defense=get_player_defense)
+
 # ====================== КЛАВИАТУРЫ ======================
 
 def main_kb():
@@ -618,7 +624,7 @@ async def menu_cancels_input(handler, message: Message, data: dict):
     """Кнопка меню отменяет ожидание ввода (ID, суммы, ставки), но не бой."""
     if message.text in MENU_BUTTONS:
         raw_state = data.get("raw_state") or ""
-        if raw_state.startswith(("Form:", "Money:")):
+        if raw_state.startswith(("Form:", "Money:", "Game:")):
             await data["state"].set_state(None)
             data["raw_state"] = None
     return await handler(message, data)
@@ -909,61 +915,6 @@ async def brun(callback: CallbackQuery, state: FSMContext):
                 reply_markup=battle_kb()
             )
     await callback.answer()
-
-# ====================== PvP ======================
-
-@dp.message(F.text == "🗡️ PvP")
-async def pvp_start(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer("Введи <b>ID</b> игрока для дуэли:", parse_mode="HTML")
-    await state.set_state(Form.pvp_id)
-
-@dp.message(Form.pvp_id)
-async def pvp_process(message: Message, state: FSMContext):
-    try:
-        oid = int(message.text.strip())
-    except:
-        await message.answer("Нужен числовой ID")
-        return
-    if oid == message.from_user.id:
-        await message.answer("Нельзя с собой")
-        await state.clear()
-        return
-
-    me = await get_user(message.from_user.id)
-    enemy = await get_user(oid)
-    if not enemy:
-        await message.answer("Игрок не найден")
-        await state.clear()
-        return
-    if (me.get("hp") or 0) <= 0 or (enemy.get("hp") or 0) <= 0:
-        await message.answer("Кто-то мёртв")
-        await state.clear()
-        return
-
-    my_power = get_player_attack(me) + get_player_defense(me) + me.get("level", 1) * 4
-    en_power = get_player_attack(enemy) + get_player_defense(enemy) + enemy.get("level", 1) * 4
-    chance = my_power / (my_power + en_power + 1)
-
-    if random.random() < chance:
-        gold = random.randint(100, 280) + enemy.get("level", 1) * 15
-        await update_user(message.from_user.id, gold=(me.get("gold") or 0) + gold, pvp_wins=(me.get("pvp_wins") or 0) + 1)
-        await update_user(oid, gold=max(0, (enemy.get("gold") or 0) - gold // 2))
-        await message.answer(f"🏆 Победа над {enemy.get('name')}!\n+{gold}💰")
-        try:
-            await bot.send_message(oid, f"💔 Тебя победил {me.get('name')} в PvP")
-        except:
-            pass
-    else:
-        gold = random.randint(50, 180)
-        await update_user(message.from_user.id, gold=max(0, (me.get("gold") or 0) - gold))
-        await update_user(oid, gold=(enemy.get("gold") or 0) + gold // 2, pvp_wins=(enemy.get("pvp_wins") or 0) + 1)
-        await message.answer(f"💀 Поражение от {enemy.get('name')}\n-{gold}💰")
-        try:
-            await bot.send_message(oid, f"🏆 Ты победил {me.get('name')} в PvP!")
-        except:
-            pass
-    await state.clear()
 
 # ====================== СЕМЬЯ ======================
 
@@ -1530,10 +1481,11 @@ async def help_cmd(message: Message):
         "• 🚗 Машины\n"
         "• 💼 Бизнес (пассивный доход)\n"
         "• 🛒 Магазин по разделам\n"
-        "• 🗡️ PvP\n"
+        "• 🗡️ PvP: пошаговые дуэли\n"
         "• 💍 Семья + ребёнок, развод\n"
         "• 🏦 Банк: депозит, снятие, переводы\n"
-        "• 🎰 Казино: рулетка и мины\n\n"
+        "• 🎰 Казино: рулетка, мины, блэкджек, орёл и решка\n"
+        "• 🂡 Дурак с другими игроками\n\n"
         f"Рефка:\n<code>https://t.me/{me.username}?start={message.from_user.id}</code>"
     )
     await message.answer(text, parse_mode="HTML")
