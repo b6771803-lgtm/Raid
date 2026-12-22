@@ -23,6 +23,9 @@ MIN_BET = 10
 MAX_BET = 100_000
 MINES_CELLS = 25
 MINES_MAX_MULT = 100.0
+INTEREST_PERCENT = 5              # в сутки
+INTEREST_CAP = 1_000_000          # проценты начисляются не больше чем на эту сумму
+DAY = 86_400
 
 router = Router()
 
@@ -49,6 +52,39 @@ async def init_economy(db: aiosqlite.Connection):
         )
     """)
     await db.commit()
+
+
+async def init_interest(db: aiosqlite.Connection):
+    # bank_base — наименьший остаток за текущие сутки: проценты идут только на него,
+    # поэтому внести деньги за минуту до начисления и забрать их не выйдет
+    await db.execute("""
+        CREATE TRIGGER IF NOT EXISTS bank_base_track AFTER UPDATE OF bank ON users
+        BEGIN
+            UPDATE users SET
+                bank_base = CASE WHEN COALESCE(OLD.bank, 0) = 0 AND NEW.bank > 0 THEN NEW.bank
+                                 ELSE MIN(COALESCE(bank_base, 0), NEW.bank) END,
+                bank_at = CASE WHEN COALESCE(OLD.bank, 0) = 0 AND NEW.bank > 0
+                               THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE bank_at END
+            WHERE user_id = NEW.user_id;
+        END
+    """)
+    await db.commit()
+
+
+async def accrue_interest(now: int):
+    """Начисляет проценты тем, у кого прошли сутки."""
+    due = now - DAY
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            "UPDATE users SET bank = bank + MIN(COALESCE(bank_base, 0), ?) * ? / 100 "
+            "WHERE bank > 0 AND bank_at <= ?",
+            (INTEREST_CAP, INTEREST_PERCENT, due),
+        )
+        await db.execute(
+            "UPDATE users SET bank_base = bank, bank_at = ? WHERE bank > 0 AND (bank_at IS NULL OR bank_at <= ?)",
+            (now, due),
+        )
+        await db.commit()
 
 
 async def balances(user_id: int):
@@ -127,6 +163,7 @@ async def bank_view(user_id: int):
         f"🏦 <b>Банк Убежища</b>\n\n"
         f"💰 На руках: {gold}\n"
         f"🏦 На счёте: {bank}\n\n"
+        f"📈 Вклад растёт на {INTEREST_PERCENT}% каждые сутки (на сумму до {INTEREST_CAP}).\n"
         f"Деньги на счёте не теряются в PvP.\n"
         f"Переводы идут со счёта на счёт.\n"
         f"Твой ID: <code>{user_id}</code>"

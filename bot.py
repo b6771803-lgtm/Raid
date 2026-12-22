@@ -13,15 +13,17 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
+    BotCommand, BotCommandScopeChat,
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
     ReplyKeyboardMarkup, KeyboardButton
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import clans
 import pvp
 from durak import router as durak_router
-from economy import BANK_BUTTON, CASINO_BUTTON, init_economy, router as economy_router
+from economy import BANK_BUTTON, CASINO_BUTTON, accrue_interest, init_economy, init_interest, router as economy_router
 from games import router as games_router
 from matches import init_matches
 
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 bot = Bot(token=BOT_TOKEN)
 # Апдейты одного игрока обрабатываются по очереди: двойные нажатия не тратят деньги дважды
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
-dp.include_routers(economy_router, games_router, durak_router, pvp.router)
+dp.include_routers(economy_router, games_router, durak_router, pvp.router, clans.router)
 last_action = {}
 
 # ====================== СОСТОЯНИЯ ======================
@@ -434,6 +436,7 @@ async def init_db():
         await db.commit()
         await init_economy(db)
         await init_matches(db)
+        await clans.init_clans(db)
 
         # Миграция — добавляем недостающие колонки (если база старая)
         columns_to_add = [
@@ -456,6 +459,8 @@ async def init_db():
             ("max_energy", "INTEGER DEFAULT 80"),
             ("energy", "INTEGER DEFAULT 80"),
             ("bank", "INTEGER DEFAULT 0"),
+            ("bank_base", "INTEGER DEFAULT 0"),
+            ("bank_at", "INTEGER"),
         ]
 
         for col_name, col_type in columns_to_add:
@@ -465,6 +470,7 @@ async def init_db():
                 logger.info(f"Добавлена колонка: {col_name}")
             except Exception:
                 pass  # колонка уже существует
+        await init_interest(db)
 
 async def get_user(user_id: int) -> Optional[dict]:
     async with aiosqlite.connect(DB_NAME) as db:
@@ -587,23 +593,26 @@ def get_player_defense(u: dict) -> int:
     return base + armor_def
 
 pvp.game.update(get_user=get_user, attack=get_player_attack, defense=get_player_defense)
+clans.game.update(get_user=get_user, attack=get_player_attack, defense=get_player_defense, admins=ADMIN_IDS)
+ADMIN_BUTTON = "🔧 Админ"
 
 # ====================== КЛАВИАТУРЫ ======================
 
-def main_kb():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="⚔️ Бой")],
-            [KeyboardButton(text="👑 Боссы"), KeyboardButton(text="🗡️ PvP")],
-            [KeyboardButton(text="🏠 Дом"), KeyboardButton(text="🚗 Гараж")],
-            [KeyboardButton(text="💼 Бизнес"), KeyboardButton(text="🛒 Магазин")],
-            [KeyboardButton(text=BANK_BUTTON), KeyboardButton(text=CASINO_BUTTON)],
-            [KeyboardButton(text="💍 Семья"), KeyboardButton(text="🎒 Инвентарь")],
-            [KeyboardButton(text="🗺️ Локации"), KeyboardButton(text="🎁 Ежедневка")],
-            [KeyboardButton(text="🏆 Топ"), KeyboardButton(text="ℹ️ Помощь")],
-        ],
-        resize_keyboard=True
-    )
+def main_kb(user_id: int = 0):
+    keyboard = [
+        [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="⚔️ Бой")],
+        [KeyboardButton(text="👑 Боссы"), KeyboardButton(text="🗡️ PvP")],
+        [KeyboardButton(text="🏠 Дом"), KeyboardButton(text="🚗 Гараж")],
+        [KeyboardButton(text="💼 Бизнес"), KeyboardButton(text="🛒 Магазин")],
+        [KeyboardButton(text=BANK_BUTTON), KeyboardButton(text=CASINO_BUTTON)],
+        [KeyboardButton(text="💍 Семья"), KeyboardButton(text="🎒 Инвентарь")],
+        [KeyboardButton(text="🗺️ Локации"), KeyboardButton(text="🎁 Ежедневка")],
+        [KeyboardButton(text="🏆 Топ"), KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text=clans.CLAN_BUTTON)],
+    ]
+    if user_id in ADMIN_IDS:
+        keyboard.append([KeyboardButton(text=ADMIN_BUTTON)])
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 def battle_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -617,7 +626,7 @@ def battle_kb():
 
 # ====================== ХЕНДЛЕРЫ ======================
 
-MENU_BUTTONS = {button.text for row in main_kb().keyboard for button in row}
+MENU_BUTTONS = {button.text for row in main_kb(ADMIN_IDS[0]).keyboard for button in row}
 
 @dp.message.outer_middleware()
 async def menu_cancels_input(handler, message: Message, data: dict):
@@ -659,12 +668,12 @@ async def cmd_start(message: Message):
                 "• PvP и Семья\n"
                 "• Огромный магазин\n\n"
                 "Нажми кнопки ниже!",
-                reply_markup=main_kb(),
+                reply_markup=main_kb(uid),
                 parse_mode="HTML"
             )
         else:
             await regenerate_energy(uid)
-            await message.answer("С возвращением!", reply_markup=main_kb())
+            await message.answer("С возвращением!", reply_markup=main_kb(uid))
     except Exception as e:
         logger.exception("Ошибка в /start")
         await message.answer("Произошла ошибка. Попробуй ещё раз /start")
@@ -1485,7 +1494,8 @@ async def help_cmd(message: Message):
         "• 💍 Семья + ребёнок, развод\n"
         "• 🏦 Банк: депозит, снятие, переводы\n"
         "• 🎰 Казино: рулетка, мины, блэкджек, орёл и решка\n"
-        "• 🂡 Дурак с другими игроками\n\n"
+        "• 🂡 Дурак с другими игроками\n"
+        "• 🛡️ Кланы, территории и войны кланов\n\n"
         f"Рефка:\n<code>https://t.me/{me.username}?start={message.from_user.id}</code>"
     )
     await message.answer(text, parse_mode="HTML")
@@ -1624,7 +1634,40 @@ async def broadcast(message: Message):
     
     await message.answer(f"✅ Рассылка завершена\nУспешно: {success}\nНе доставлено: {fail}")
 
+@dp.message(Command("take"))
+async def take(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    try:
+        _, uid, amount = message.text.split()
+        uid, amount = int(uid), int(amount)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        return await message.answer("Использование: /take ID количество")
+    u = await get_user(uid)
+    if not u:
+        return await message.answer("Игрок не найден")
+    await update_user(uid, gold=max(0, (u.get("gold") or 0) - amount))
+    await message.answer(f"✅ Забрано золото у игрока {uid}. Было {u.get('gold') or 0}")
+
+@dp.message(Command("player"))
+async def player_info(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = message.text.split()
+    u = await get_user(int(parts[1])) if len(parts) == 2 and parts[1].isdigit() else None
+    if not u:
+        return await message.answer("Использование: /player ID")
+    clan = await clans.clan_of(u["user_id"])
+    await message.answer(
+        f"{u.get('name')} (@{u.get('username') or '—'})\n"
+        f"Уровень {u.get('level')}, золото {u.get('gold')}, в банке {u.get('bank') or 0}, кристаллы {u.get('crystals')}\n"
+        f"Клан: {clan['name'] if clan else 'нет'}"
+    )
+
 @dp.message(Command("admin"))
+@dp.message(F.text == ADMIN_BUTTON)
 async def admin_help(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
@@ -1637,6 +1680,12 @@ async def admin_help(message: Message):
         "/heal — полностью восстановить себя\n"
         "/stats — количество игроков\n"
         "/broadcast текст — рассылка всем\n"
+        "/player ID — информация об игроке\n"
+        "/take ID количество — забрать золото\n"
+        "/clans — список кланов с номерами\n"
+        "/clangold номер сумма — добавить золото в казну клана\n"
+        "/delclan номер — удалить клан\n"
+        "/freeland номер — освободить территорию\n"
         "/admin — этот список\n\n"
         "<b>Примеры предметов:</b>\n"
         "stimpack, super_stim, energy_drink,\n"
@@ -1645,10 +1694,42 @@ async def admin_help(message: Message):
     )
     await message.answer(text, parse_mode="HTML")
 
+ADMIN_COMMANDS = {
+    "admin": "Все админ-команды", "give": "Выдать золото: ID сумма", "take": "Забрать золото: ID сумма",
+    "crystals": "Выдать кристаллы: ID сумма", "setlevel": "Уровень: ID уровень",
+    "giveitem": "Предмет: ID предмет кол-во", "heal": "Восстановить себя", "player": "Игрок: ID",
+    "stats": "Число игроков", "broadcast": "Рассылка: текст", "clans": "Список кланов",
+    "clangold": "Казна клана: номер сумма", "delclan": "Удалить клан: номер", "freeland": "Освободить территорию: номер",
+}
+
+async def set_admin_commands():
+    """Подсказки по кнопке «/» в Telegram — только в чате админа."""
+    commands = [BotCommand(command=c, description=d) for c, d in ADMIN_COMMANDS.items()]
+    for admin in ADMIN_IDS:
+        try:
+            await bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=admin))
+        except Exception:
+            logger.warning("Не удалось задать команды админу %s", admin)
+
+async def background():
+    """Раз в минуту: проценты по вкладам, доход территорий, бои кланов."""
+    while True:
+        try:
+            await accrue_interest(int(time.time()))
+            await clans.clan_tick(bot)
+        except Exception:
+            logger.exception("Ошибка фоновой задачи")
+        await asyncio.sleep(60)
+
 async def main():
     await init_db()
+    await set_admin_commands()
+    task = asyncio.create_task(background())
     logger.info("Бот запущен успешно")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        task.cancel()
 
 if __name__ == "__main__":
     asyncio.run(main())
