@@ -263,7 +263,7 @@ async def casino_menu(message: Message):
         f"🎰 <b>Казино</b>\n\n💰 На руках: {money[0]}\nСтавка: от {MIN_BET} до {MAX_BET}",
         reply_markup=kb([("🎡 Рулетка", "cas_roulette"), ("💣 Мины", "cas_mines")],
                         [("🃏 Блэкджек", "cas_bj"), ("🪙 Орёл и решка", "cas_coin")],
-                        [("🂡 Дурак с игроками", "cas_durak")]),
+                        [("🂡 Дурак на 2–6 игроков", "cas_durak")]),
         parse_mode="HTML",
     )
 

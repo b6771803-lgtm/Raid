@@ -24,6 +24,14 @@ async def init_matches(db: aiosqlite.Connection):
             updated REAL
         )
     """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS durak_stats (
+            user_id INTEGER PRIMARY KEY,
+            games INTEGER DEFAULT 0,
+            fools INTEGER DEFAULT 0,
+            draws INTEGER DEFAULT 0
+        )
+    """)
     await db.commit()
 
 
@@ -53,6 +61,33 @@ async def find(kind: str, user_id: int) -> dict | None:
 
 async def open_tables(kind: str) -> list[dict]:
     return await _select("kind=? AND p2 IS NULL ORDER BY id LIMIT 10", (kind,))
+
+
+async def all_of(kind: str) -> list[dict]:
+    return await _select("kind=? ORDER BY id", (kind,))
+
+
+async def seat(match: dict, take_from: int | None = None, refund: int | None = None) -> bool:
+    """Сажает за общий стол (списывает ставку) или убирает из-за него (возвращает) вместе с сохранением."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        if take_from and not await _take(db, take_from, match["stake"]):
+            return False
+        if refund:
+            await db.execute("UPDATE users SET gold=COALESCE(gold,0)+? WHERE user_id=?", (match["stake"], refund))
+        match["updated"] = time.time()
+        await db.execute(
+            "UPDATE matches SET state=?, updated=? WHERE id=?",
+            (json.dumps(match["state"]), match["updated"], match["id"]),
+        )
+        await db.commit()
+    return True
+
+
+async def durak_stats(user_id: int) -> tuple[int, int, int]:
+    """(партий, раз в дураках, ничьих)."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT games, fools, draws FROM durak_stats WHERE user_id=?", (user_id,)) as cur:
+            return await cur.fetchone() or (0, 0, 0)
 
 
 async def _take(db, user_id: int, stake: int) -> bool:
@@ -112,7 +147,8 @@ async def raise_stake(match: dict, user_id: int) -> bool:
 
 
 async def finish(match_id: int, payouts: dict[int, int] | None = None, wins: int | None = None,
-                 losses: dict[int, int] | None = None) -> bool:
+                 losses: dict[int, int] | None = None,
+                 durak: dict[int, tuple[bool, bool]] | None = None) -> bool:
     """Удаляет партию и в той же транзакции раздаёт золото. Второй раз ничего не заплатит."""
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute("DELETE FROM matches WHERE id=?", (match_id,))
@@ -122,6 +158,13 @@ async def finish(match_id: int, payouts: dict[int, int] | None = None, wins: int
             await db.execute("UPDATE users SET gold=COALESCE(gold,0)+? WHERE user_id=?", (amount, user_id))
         for user_id, amount in (losses or {}).items():
             await db.execute("UPDATE users SET gold=MAX(0, gold-?) WHERE user_id=?", (amount, user_id))
+        for user_id, (fool, draw) in (durak or {}).items():
+            await db.execute(
+                "INSERT INTO durak_stats (user_id, games, fools, draws) VALUES (?, 1, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET games=games+1, fools=fools+excluded.fools, "
+                "draws=draws+excluded.draws",
+                (user_id, int(fool), int(draw)),
+            )
         if wins:
             await db.execute("UPDATE users SET pvp_wins=COALESCE(pvp_wins,0)+1 WHERE user_id=?", (wins,))
         await db.commit()
