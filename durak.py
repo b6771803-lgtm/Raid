@@ -1,4 +1,4 @@
-"""Подкидной дурак на 2–6 игроков, колода 36 карт."""
+"""Подкидной дурак: от одного человека (с ботами) до 12 игроков, колода 36 карт."""
 import asyncio
 import random
 import time
@@ -9,15 +9,17 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 import board
+import cards
 import matches
 from economy import DB_NAME, MAX_BET, MIN_BET, balances, kb, parse_amount
 
 IDLE_LIMIT = 300
-MAX_PLAYERS = 6
-LOG_LINES = 6
+MAX_PLAYERS = 12
+LOG_LINES = 4
+BOT_CHOICES = (1, 2, 3, 5)
 RANKS = ["6", "7", "8", "9", "10", "J", "Q", "K", "A"]
 SUITS = ["♠️", "♥️", "♦️", "♣️"]
 
@@ -48,11 +50,13 @@ def deal(players: list[int], deck: list[int] | None = None) -> dict:
     if deck is None:
         deck = random.sample(range(36), 36)
     trump = deck[-1] // 9
-    hands = {str(uid): deck[i * 6:i * 6 + 6] for i, uid in enumerate(players)}
+    # Больше шести игроков — раздаём поровну меньше карт
+    size = min(6, 36 // len(players))
+    hands = {str(uid): deck[i * size:i * size + size] for i, uid in enumerate(players)}
     # Первым ходит тот, у кого младший козырь
     trumps = [(card, uid) for uid in players for card in hands[str(uid)] if card // 9 == trump]
     attacker = min(trumps)[1] if trumps else players[0]
-    state = {"status": "active", "players": list(players), "deck": deck[len(players) * 6:],
+    state = {"status": "active", "players": list(players), "deck": deck[len(players) * size:], "size": size,
              "trump_card": deck[-1], "hands": hands, "attacker": attacker, "table": [], "taking": False,
              "passed": [], "out": [], "discard": 0, "round": 1, "log": [], "fool": None}
     state["defender"] = next_after(state, attacker)
@@ -61,7 +65,7 @@ def deal(players: list[int], deck: list[int] | None = None) -> dict:
 
 def upgrade(state: dict):
     """Партии на двоих, начатые до появления общего стола."""
-    for key, value in (("passed", []), ("out", []), ("discard", 0), ("round", 1), ("log", []), ("fool", None)):
+    for key, value in (("passed", []), ("out", []), ("discard", 0), ("round", 1), ("log", []), ("fool", None), ("size", 6)):
         state.setdefault(key, value)
     state.setdefault("defender", next_after(state, state["attacker"]))
 
@@ -132,7 +136,7 @@ def end_round(state: dict):
     order = [u for u in clockwise(state, state["attacker"]) if u != defend and u not in state["out"]] + [defend]
     for uid in order:
         hand = state["hands"][str(uid)]
-        while len(hand) < 6 and state["deck"]:
+        while len(hand) < state["size"] and state["deck"]:
             hand.append(state["deck"].pop(0))
 
     if not state["deck"]:
@@ -195,6 +199,45 @@ def play(state: dict, uid: int, action: str) -> str | None:
     return None
 
 
+# ====================== БОТЫ ======================
+
+def is_bot(uid: int) -> bool:
+    return uid < 0
+
+
+def bot_action(state: dict, uid: int) -> str:
+    """Бот ходит младшей картой и бережёт козыри."""
+    trump = state["trump_card"] // 9
+    hand = sorted(state["hands"][str(uid)], key=lambda c: (c // 9 == trump, c % 9))
+    if uid == state["defender"]:
+        for i in unbeaten(state):
+            for card in hand:
+                if beats(card, state["table"][i][0], trump):
+                    return str(card)
+        return "take"
+    for card in hand:
+        # Козыри и старшие карты подкидывать жалко, пока колода не кончилась
+        if can_attack(state, uid, card) and (
+                not state["table"] or not state["deck"] or (card // 9 != trump and card % 9 < 6)):
+            return str(card)
+    return "done"
+
+
+def run_bots(state: dict):
+    """Боты делают все свои ходы, пока очередь не дойдёт до людей."""
+    for _ in range(3000):
+        bots = [u for u in waiting_for(state) if is_bot(u)]
+        if not bots:
+            return
+        play(state, bots[0], bot_action(state, bots[0]))
+
+
+def add_bot(table: dict):
+    uid = min([0] + table["players"]) - 1
+    table["players"].append(uid)
+    table["names"][str(uid)] = f"🤖 Бот {-uid}"
+
+
 def payouts(players: list[int], out: list[int], fool: int | None, stake: int) -> dict[int, int]:
     """Банк делят все, кроме дурака; остаток от деления — вышедшему первым."""
     if not fool:
@@ -207,7 +250,9 @@ def payouts(players: list[int], out: list[int], fool: int | None, stake: int) ->
 # ====================== ИНТЕРФЕЙС ======================
 
 RULES = (
-    "📖 <b>Подкидной дурак, 2–6 игроков, 36 карт</b>\n\n"
+    "📖 <b>Подкидной дурак, 36 карт, до 12 мест</b>\n\n"
+    "• До 6 игроков раздаётся по 6 карт, дальше поровну меньше.\n"
+    "• Боты садятся только за столы без ставки.\n"
     "• Первым ходит тот, у кого младший козырь. Отбивается следующий по кругу.\n"
     "• Карту бьют старшей той же масти или козырем.\n"
     "• Подкидывать могут все, кроме отбивающегося: только достоинства, которые уже на столе. "
@@ -221,7 +266,7 @@ RULES = (
 
 
 def person(state: dict, uid: int) -> str:
-    return escape(state["names"].get(str(uid), "Игрок"))
+    return escape(state["names"].get(str(uid), "Игрок")[:16])
 
 
 def render(match: dict, viewer: int):
@@ -233,21 +278,17 @@ def render(match: dict, viewer: int):
         f"🃏 <b>Дурак</b> · стол №{match['id']} · раунд {state['round']}",
         f"💰 Ставка {match['stake']} · банк {match['stake'] * len(state['players'])}",
         f"Козырь: <b>{name(state['trump_card'])}</b> · колода: {len(state['deck'])} · бито: {state['discard']}",
-        "\n<b>Игроки по кругу:</b>",
+        "",
     ]
-    for uid in state["players"]:
+    for number, uid in enumerate(state["players"], 1):
         you = " (ты)" if uid == viewer else ""
         if uid in state["out"]:
-            lines.append(f"🏁 {person(state, uid)}{you} — вышел {state['out'].index(uid) + 1}-м")
+            lines.append(f"🏁 #{number} {person(state, uid)}{you} — вышел {state['out'].index(uid) + 1}-м")
             continue
         role = "⚔️" if uid == state["attacker"] else "🛡" if uid == state["defender"] else "▫️"
         mark = " · пас" if uid in state["passed"] else " · ⏳" if uid in waiting else ""
-        lines.append(f"{role} {person(state, uid)}{you} — 🂠 {len(state['hands'][str(uid)])}{mark}")
+        lines.append(f"{role} #{number} {person(state, uid)}{you} — 🂠 {len(state['hands'][str(uid)])}{mark}")
 
-    table = "\n".join(
-        f"  {name(a)}  ←  {name(d)}" if d is not None else f"  {name(a)}  ←  ❔" for a, d in state["table"]
-    ) or "  пусто"
-    lines.append(f"\n<b>Стол:</b>\n{table}")
     if state["log"]:
         lines.append("\n<b>Последние ходы:</b>")
         lines += [f"• {person(state, uid) + ': ' if uid else ''}{text}" for uid, text in state["log"]]
@@ -266,8 +307,8 @@ def render(match: dict, viewer: int):
         lines.append(f"\n{role}. Карт: {len(hand)}, ★ — козыри.")
         lines.append("👉 <b>Твой ход</b>" if viewer in waiting else
                      "⏳ Ждём: " + ", ".join(person(state, u) for u in waiting))
-        cards = [(("★ " if c // 9 == trump else "") + name(c), f"{action}{c}") for c in hand]
-        rows = [cards[i:i + 4] for i in range(0, len(cards), 4)]
+        buttons = [(("★ " if c // 9 == trump else "") + name(c), f"{action}{c}") for c in hand]
+        rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
         done = f"{action}done{state['round']}"
         if viewer == state["defender"]:
             if unbeaten(state) and not state["taking"]:
@@ -281,7 +322,21 @@ def render(match: dict, viewer: int):
     if viewer not in waiting:
         tail.append(("⏰ Не ходит", action + "idle"))
     rows.append(tail)
-    return "\n".join(lines), kb(*rows)
+
+    others = [(n, len(state["hands"][str(u)]),
+               "attack" if u == state["attacker"] else "defend" if u == state["defender"] else "")
+              for n, u in enumerate(state["players"], 1) if u != viewer and u not in state["out"]]
+    playable = set()
+    if viewer in waiting or (viewer != state["defender"] and state["table"]):
+        for card in hand:
+            if viewer == state["defender"]:
+                if any(beats(card, state["table"][i][0], trump) for i in unbeaten(state)):
+                    playable.add(card)
+            elif can_attack(state, viewer, card):
+                playable.add(card)
+    image = cards.table(state["trump_card"], len(state["deck"]), state["discard"], others,
+                        state["table"], hand, playable)
+    return "\n".join(lines), kb(*rows), image
 
 
 def lobby(match: dict, viewer: int):
@@ -301,6 +356,14 @@ def lobby(match: dict, viewer: int):
         rows = [[("✉️ Позвать по ID", action + "invite")], [("❌ Отменить стол", action + "cancel")]]
         if len(players) > 1:
             rows.insert(0, [("▶️ Начать игру", action + "start")])
+        if not stake:
+            bots = []
+            if len(players) < MAX_PLAYERS:
+                bots.append(("🤖 Добавить бота", action + "addbot"))
+            if any(map(is_bot, players)):
+                bots.append(("➖ Убрать бота", action + "delbot"))
+            if bots:
+                rows.insert(-1, bots)
     else:
         lines.append("\nЖдём, когда хозяин стола начнёт.")
         rows = [[("🚪 Встать из-за стола", action + "leave")]]
@@ -346,7 +409,8 @@ async def finish_game(bot: Bot, match: dict, fool: int | None, reason: str, acto
     state, stake = match["state"], match["stake"]
     players = state["players"]
     paid = payouts(players, state["out"], fool, stake)
-    stats = {uid: (uid == fool, fool is None) for uid in players}
+    # Партии с ботами в статистику не идут
+    stats = {} if any(map(is_bot, players)) else {uid: (uid == fool, fool is None) for uid in players}
     if not await matches.finish(match["id"], paid, durak=stats):
         return
 
@@ -386,8 +450,10 @@ async def start_game(bot: Bot, match: dict, actor: CallbackQuery | None):
     old = match["state"]
     state = deal(old["players"])
     state["names"], state["msg"] = old["names"], old.get("msg", {})
+    state["photos"] = old.get("photos", [])
     match["state"] = state
     log(state, state["attacker"], "начинает (младший козырь)")
+    run_bots(state)
     await board.show(bot, match, lambda u: render(match, u), actor)
     await matches.save(match)
 
@@ -405,10 +471,12 @@ async def durak_menu(callback: CallbackQuery):
                 await board.resend(callback.message, uid, match, view(match, uid))
     else:
         games, fools, draws = await matches.durak_stats(uid)
-        await callback.message.answer(
-            f"🃏 <b>Дурак</b> — подкидной, 2–{MAX_PLAYERS} игроков, 36 карт.\n\n"
+        await callback.message.answer_photo(
+            BufferedInputFile(cards.banner(), "durak.png"),
+            caption=f"🃏 <b>Дурак</b> — подкидной, 36 карт. Играй с людьми или ботами, до {MAX_PLAYERS} мест.\n\n"
             f"📊 Партий: {games} · побед: {games - fools - draws} · в дураках: {fools} · ничьих: {draws}",
             reply_markup=kb(
+                [("🤖 Играть с ботами", "durak_bots")],
                 [("🪑 Открыть стол для всех", "durak_open")],
                 [("🔒 Стол по приглашениям", "durak_invite")],
                 [("🔎 Найти стол", "durak_list")],
@@ -416,6 +484,34 @@ async def durak_menu(callback: CallbackQuery):
             ),
             parse_mode="HTML",
         )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "durak_bots")
+async def durak_bots(callback: CallbackQuery):
+    row = [(f"{n} 🤖", f"durak_bots_{n}") for n in BOT_CHOICES]
+    await callback.message.answer("Сколько ботов посадить? Игра без ставки.", reply_markup=kb(row))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("durak_bots_"))
+async def durak_bots_start(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    count = int(callback.data.rsplit("_", 1)[1])
+    if count not in BOT_CHOICES:
+        return await callback.answer()
+    if not await balances(uid):
+        return await callback.answer("Сначала /start", show_alert=True)
+    async with seat_lock:
+        if await my_match(uid):
+            return await callback.answer("Ты уже сидишь за столом: открой «Дурак»", show_alert=True)
+        table = {"status": "pending", "players": [uid], "invited": [], "private": True,
+                 "names": {str(uid): await player_name(uid)}}
+        for _ in range(count):
+            add_bot(table)
+        match = await matches.create("durak", uid, None, 0, table)
+    async with matches.locks[match["id"]]:
+        await start_game(bot, match, callback)
     await callback.answer()
 
 
@@ -540,6 +636,14 @@ async def lobby_action(callback: CallbackQuery, bot: Bot, state: FSMContext, mat
         if await matches.finish(match["id"], {u: match["stake"] for u in table["players"]}):
             await board.show(bot, match, lambda u: ("Стол убран, ставки возвращены.", None), callback,
                              quiet=set(table["players"]))
+    elif action == "addbot" and uid == owner and not match["stake"]:
+        if len(table["players"]) >= MAX_PLAYERS:
+            return await callback.answer("Все места заняты", show_alert=True)
+        add_bot(table)
+        await show_lobby(bot, match, callback)
+    elif action == "delbot" and uid == owner and any(map(is_bot, table["players"])):
+        table["players"].remove([u for u in table["players"] if is_bot(u)][-1])
+        await show_lobby(bot, match, callback)
     elif action == "start" and uid == owner:
         if len(table["players"]) < 2:
             return await callback.answer("Нужен хотя бы ещё один игрок", show_alert=True)
@@ -595,6 +699,7 @@ async def durak_action(callback: CallbackQuery, bot: Bot, state: FSMContext):
                 for player in before:
                     log(game, player, "пас (не успел)")
                 resolve(game)
+                run_bots(game)
                 if game["status"] == "over":
                     await finish_game(bot, match, game["fool"], "Карты закончились.", callback)
                 else:
@@ -610,6 +715,7 @@ async def durak_action(callback: CallbackQuery, bot: Bot, state: FSMContext):
             error = play(game, uid, action)
             if error:
                 return await callback.answer(error)
+            run_bots(game)
             if game["status"] == "over":
                 await finish_game(bot, match, game["fool"], "Карты закончились.", callback)
             else:
