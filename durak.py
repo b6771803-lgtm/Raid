@@ -46,7 +46,7 @@ def beats(defence: int, attack: int, trump: int) -> bool:
     return defence // 9 == trump
 
 
-def deal(players: list[int], deck: list[int] | None = None) -> dict:
+def deal(players: list[int], deck: list[int] | None = None, transfer: bool = False) -> dict:
     if deck is None:
         deck = random.sample(range(36), 36)
     trump = deck[-1] // 9
@@ -58,14 +58,14 @@ def deal(players: list[int], deck: list[int] | None = None) -> dict:
     attacker = min(trumps)[1] if trumps else players[0]
     state = {"status": "active", "players": list(players), "deck": deck[len(players) * size:], "size": size,
              "trump_card": deck[-1], "hands": hands, "attacker": attacker, "table": [], "taking": False,
-             "passed": [], "out": [], "discard": 0, "round": 1, "log": [], "fool": None}
+             "transfer": transfer, "passed": [], "out": [], "discard": 0, "round": 1, "log": [], "fool": None}
     state["defender"] = next_after(state, attacker)
     return state
 
 
 def upgrade(state: dict):
     """Партии на двоих, начатые до появления общего стола."""
-    for key, value in (("passed", []), ("out", []), ("discard", 0), ("round", 1), ("log", []), ("fool", None), ("size", 6)):
+    for key, value in (("passed", []), ("out", []), ("discard", 0), ("round", 1), ("log", []), ("fool", None), ("size", 6), ("transfer", False)):
         state.setdefault(key, value)
     state.setdefault("defender", next_after(state, state["attacker"]))
 
@@ -88,13 +88,38 @@ def unbeaten(state: dict) -> list[int]:
     return [i for i, (_, d) in enumerate(state["table"]) if d is None]
 
 
+def table_limit(state: dict) -> int:
+    """Пока не было ни одного «бито», на стол кладут не больше пяти карт."""
+    return 6 if state["discard"] else 5
+
+
+def can_transfer(state: dict, uid: int, card: int) -> bool:
+    """Перевод: ничего ещё не отбито, карта того же достоинства, следующему хватает карт."""
+    table = state["table"]
+    if not state["transfer"] or uid != state["defender"] or state["taking"] or not table:
+        return False
+    if any(d is not None for _, d in table) or card % 9 != table[0][0] % 9:
+        return False
+    return len(table) < min(table_limit(state), len(state["hands"][str(next_after(state, uid))]))
+
+
+def transfer(state: dict, uid: int, card: int):
+    log(state, uid, f"переводит {name(card)}")
+    state["hands"][str(uid)].remove(card)
+    state["table"].append([card, None])
+    state["defender"] = next_after(state, uid)
+    if state["defender"] == state["attacker"]:
+        state["attacker"] = uid
+    state["passed"] = []
+
+
 def can_attack(state: dict, uid: int, card: int) -> bool:
     table = state["table"]
     if uid == state["defender"] or uid in state["out"]:
         return False
     if not table:
         return uid == state["attacker"]
-    if len(table) >= 6 or len(unbeaten(state)) >= len(state["hands"][str(state["defender"])]):
+    if len(table) >= table_limit(state) or len(unbeaten(state)) >= len(state["hands"][str(state["defender"])]):
         return False
     return card % 9 in {c % 9 for pair in table for c in pair if c is not None}
 
@@ -160,11 +185,16 @@ def resolve(state: dict):
 
 
 def play(state: dict, uid: int, action: str) -> str | None:
-    """action: номер карты, "done" (пас / бито) или "take". Возвращает текст ошибки."""
+    """action: номер карты, "tr<номер>" (перевод), "done" (пас / бито) или "take". Возвращает текст ошибки."""
     if uid in state["out"]:
         return "Ты уже вышел из партии"
     hand = state["hands"][str(uid)]
-    if action == "take":
+    if action.startswith("tr"):
+        card = int(action[2:])
+        if card not in hand or not can_transfer(state, uid, card):
+            return "Сейчас перевести нельзя"
+        transfer(state, uid, card)
+    elif action == "take":
         if uid != state["defender"] or state["taking"] or not unbeaten(state):
             return "Сейчас нельзя взять"
         state["taking"], state["passed"] = True, []
@@ -190,6 +220,10 @@ def play(state: dict, uid: int, action: str) -> str | None:
             target = next((i for i in unbeaten(state)
                            if beats(card, state["table"][i][0], state["trump_card"] // 9)), None)
             if target is None:
+                if can_transfer(state, uid, card):
+                    transfer(state, uid, card)
+                    resolve(state)
+                    return None
                 return "Этой картой не отбиться"
             log(state, uid, f"бьёт {name(state['table'][target][0])} картой {name(card)}")
             hand.remove(card)
@@ -210,6 +244,9 @@ def bot_action(state: dict, uid: int) -> str:
     trump = state["trump_card"] // 9
     hand = sorted(state["hands"][str(uid)], key=lambda c: (c // 9 == trump, c % 9))
     if uid == state["defender"]:
+        for card in hand:
+            if card // 9 != trump and can_transfer(state, uid, card):
+                return f"tr{card}"
         for i in unbeaten(state):
             for card in hand:
                 if beats(card, state["table"][i][0], trump):
@@ -253,6 +290,9 @@ RULES = (
     "📖 <b>Подкидной дурак, 36 карт, до 12 мест</b>\n\n"
     "• До 6 игроков раздаётся по 6 карт, дальше поровну меньше.\n"
     "• Боты садятся только за столы без ставки.\n"
+    "• <b>Переводной:</b> пока ничего не отбито, положи карту того же достоинства — "
+    "отбиваться будет следующий, если у него хватает карт.\n"
+    "• До первого «бито» на стол кладут не больше 5 карт.\n"
     "• Первым ходит тот, у кого младший козырь. Отбивается следующий по кругу.\n"
     "• Карту бьют старшей той же масти или козырем.\n"
     "• Подкидывать могут все, кроме отбивающегося: только достоинства, которые уже на столе. "
@@ -265,6 +305,10 @@ RULES = (
 )
 
 
+def mode_name(state: dict) -> str:
+    return "Переводной" if state.get("transfer") else "Подкидной"
+
+
 def person(state: dict, uid: int) -> str:
     return escape(state["names"].get(str(uid), "Игрок")[:16])
 
@@ -275,7 +319,7 @@ def render(match: dict, viewer: int):
     hand = sorted(state["hands"][str(viewer)], key=lambda c: (c // 9 == trump, c // 9, c % 9))
     waiting = waiting_for(state)
     lines = [
-        f"🃏 <b>Дурак</b> · стол №{match['id']} · раунд {state['round']}",
+        f"🃏 <b>{mode_name(state)} дурак</b> · стол №{match['id']} · раунд {state['round']}",
         f"💰 Ставка {match['stake']} · банк {match['stake'] * len(state['players'])}",
         f"Козырь: <b>{name(state['trump_card'])}</b> · колода: {len(state['deck'])} · бито: {state['discard']}",
         "",
@@ -310,6 +354,8 @@ def render(match: dict, viewer: int):
         buttons = [(("★ " if c // 9 == trump else "") + name(c), f"{action}{c}") for c in hand]
         rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
         done = f"{action}done{state['round']}"
+        moves = [(f"🔁 Перевести {name(c)}", f"{action}tr{c}") for c in hand if can_transfer(state, viewer, c)]
+        rows += [moves[i:i + 2] for i in range(0, len(moves), 2)]
         if viewer == state["defender"]:
             if unbeaten(state) and not state["taking"]:
                 rows.append([("📥 Беру", action + "take")])
@@ -330,7 +376,7 @@ def render(match: dict, viewer: int):
     if viewer in waiting or (viewer != state["defender"] and state["table"]):
         for card in hand:
             if viewer == state["defender"]:
-                if any(beats(card, state["table"][i][0], trump) for i in unbeaten(state)):
+                if can_transfer(state, viewer, card) or any(beats(card, state["table"][i][0], trump) for i in unbeaten(state)):
                     playable.add(card)
             elif can_attack(state, viewer, card):
                 playable.add(card)
@@ -343,7 +389,7 @@ def lobby(match: dict, viewer: int):
     state = match["state"]
     players, stake = state["players"], match["stake"]
     lines = [
-        f"🪑 <b>Дурак</b> · стол №{match['id']} · {'закрытый' if state['private'] else 'открытый'}",
+        f"🪑 <b>{mode_name(state)} дурак</b> · стол №{match['id']} · {'закрытый' if state['private'] else 'открытый'}",
         f"💰 Ставка {stake} · банк {stake * len(players)}",
         f"\n<b>За столом {len(players)}/{MAX_PLAYERS}:</b>",
     ]
@@ -367,6 +413,9 @@ def lobby(match: dict, viewer: int):
     else:
         lines.append("\nЖдём, когда хозяин стола начнёт.")
         rows = [[("🚪 Встать из-за стола", action + "leave")]]
+    if viewer == match["p1"]:
+        other = "подкидной" if state.get("transfer") else "переводной"
+        rows.append([(f"🔁 Сменить на {other}", action + "mode")])
     rows.append([("🔄 Обновить", action + "refresh"), ("📖 Правила", "durak_rules")])
     return "\n".join(lines), kb(*rows)
 
@@ -448,7 +497,7 @@ async def show_lobby(bot: Bot, match: dict, actor=None):
 
 async def start_game(bot: Bot, match: dict, actor: CallbackQuery | None):
     old = match["state"]
-    state = deal(old["players"])
+    state = deal(old["players"], transfer=old.get("transfer", False))
     state["names"], state["msg"] = old["names"], old.get("msg", {})
     state["photos"] = old.get("photos", [])
     match["state"] = state
@@ -473,7 +522,7 @@ async def durak_menu(callback: CallbackQuery):
         games, fools, draws = await matches.durak_stats(uid)
         await callback.message.answer_photo(
             BufferedInputFile(cards.banner(), "durak.png"),
-            caption=f"🃏 <b>Дурак</b> — подкидной, 36 карт. Играй с людьми или ботами, до {MAX_PLAYERS} мест.\n\n"
+            caption=f"🃏 <b>Дурак</b> — подкидной и переводной, 36 карт. Играй с людьми или ботами, до {MAX_PLAYERS} мест.\n\n"
             f"📊 Партий: {games} · побед: {games - fools - draws} · в дураках: {fools} · ничьих: {draws}",
             reply_markup=kb(
                 [("🤖 Играть с ботами", "durak_bots")],
@@ -489,15 +538,18 @@ async def durak_menu(callback: CallbackQuery):
 
 @router.callback_query(F.data == "durak_bots")
 async def durak_bots(callback: CallbackQuery):
-    row = [(f"{n} 🤖", f"durak_bots_{n}") for n in BOT_CHOICES]
-    await callback.message.answer("Сколько ботов посадить? Игра без ставки.", reply_markup=kb(row))
+    rows = []
+    for mode, title in ((0, "Подкидной"), (1, "Переводной")):
+        rows.append([(f"{title} ↓", "durak_rules")])
+        rows.append([(f"{n} 🤖", f"durak_bots_{mode}_{n}") for n in BOT_CHOICES])
+    await callback.message.answer("Режим и сколько ботов? Игра без ставки.", reply_markup=kb(*rows))
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("durak_bots_"))
 async def durak_bots_start(callback: CallbackQuery, bot: Bot):
     uid = callback.from_user.id
-    count = int(callback.data.rsplit("_", 1)[1])
+    mode, count = map(int, callback.data.split("_")[2:])
     if count not in BOT_CHOICES:
         return await callback.answer()
     if not await balances(uid):
@@ -505,7 +557,7 @@ async def durak_bots_start(callback: CallbackQuery, bot: Bot):
     async with seat_lock:
         if await my_match(uid):
             return await callback.answer("Ты уже сидишь за столом: открой «Дурак»", show_alert=True)
-        table = {"status": "pending", "players": [uid], "invited": [], "private": True,
+        table = {"status": "pending", "players": [uid], "invited": [], "private": True, "transfer": bool(mode),
                  "names": {str(uid): await player_name(uid)}}
         for _ in range(count):
             add_bot(table)
@@ -636,6 +688,9 @@ async def lobby_action(callback: CallbackQuery, bot: Bot, state: FSMContext, mat
         if await matches.finish(match["id"], {u: match["stake"] for u in table["players"]}):
             await board.show(bot, match, lambda u: ("Стол убран, ставки возвращены.", None), callback,
                              quiet=set(table["players"]))
+    elif action == "mode" and uid == owner:
+        table["transfer"] = not table.get("transfer", False)
+        await show_lobby(bot, match, callback)
     elif action == "addbot" and uid == owner and not match["stake"]:
         if len(table["players"]) >= MAX_PLAYERS:
             return await callback.answer("Все места заняты", show_alert=True)

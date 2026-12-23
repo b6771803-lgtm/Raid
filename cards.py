@@ -1,4 +1,4 @@
-"""Картинки для дурака: стол и карты рисуются на лету."""
+"""Картинки: стол дурака, комната и здание бизнеса рисуются на лету."""
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
@@ -133,4 +133,110 @@ def banner() -> bytes:
         x = 280 + i * 80
         d.ellipse((x - 30, 278, x + 30, 338), fill=WHITE)
         suit(d, i, x, 308, 18)
+    return png(image)
+
+
+def room(items, level: int) -> bytes:
+    """Комната с купленными вещами; стены богаче с уровнем дома."""
+    walls = ["#7a6a52", "#8c7b68", "#a89478", "#c3ad8f", "#cfc0a8", "#b9c7cf", "#aebfd6"]
+    image = Image.new("RGB", (W, 500), walls[min(len(walls) - 1, (level - 1) // 2)])
+    d = ImageDraw.Draw(image)
+    d.rectangle((0, 340, W, 500), fill="#6b4a32")
+    for y in range(372, 500, 32):
+        d.line((0, y, W, y), fill="#5a3d29", width=2)
+    # окно
+    d.rounded_rectangle((330, 40, 470, 170), 8, fill="#8fd0f0", outline=WHITE, width=8)
+    d.line((400, 40, 400, 170), fill=WHITE, width=6)
+    d.line((330, 105, 470, 105), fill=WHITE, width=6)
+    if "books" in items:
+        d.rectangle((30, 60, 170, 200), fill="#5d3f28")
+        for row in range(3):
+            for i in range(9):
+                color = ["#c0392b", "#2980b9", "#27ae60", "#f1c40f"][(row + i) % 4]
+                d.rectangle((38 + i * 14, 70 + row * 43 + i % 3 * 4, 49 + i * 14, 105 + row * 43), fill=color)
+    if "tv" in items:
+        d.rounded_rectangle((560, 70, 770, 200), 10, fill=BLACK)
+        d.rectangle((572, 82, 758, 188), fill="#3a7bd5")
+        d.ellipse((640, 110, 690, 160), fill=GOLD)
+    if "console" in items:
+        d.rounded_rectangle((610, 210, 720, 232), 6, fill="#444b55")
+        d.ellipse((625, 215, 637, 227), fill=RED)
+    if "fridge" in items:
+        d.rounded_rectangle((195, 150, 285, 350), 8, fill="#e8eef2", outline="#9aa7b0", width=3)
+        d.line((195, 222, 285, 222), fill="#9aa7b0", width=3)
+        d.line((270, 170, 270, 205), fill="#667", width=5)
+        d.line((270, 240, 270, 290), fill="#667", width=5)
+    if "stove" in items:
+        d.rectangle((485, 250, 555, 350), fill="#d8d8d8", outline="#888", width=3)
+        d.rectangle((495, 285, 545, 335), fill=BLACK)
+        for x in (500, 530):
+            d.ellipse((x, 242, x + 20, 252), fill=BLACK)
+    if "aquarium" in items:
+        d.rectangle((40, 250, 170, 330), fill="#4fc3e8", outline=WHITE, width=4)
+        d.rectangle((50, 330, 160, 370), fill="#4a3020")
+        for x, y, c in ((70, 270, "#ff8c00"), (115, 295, GOLD), (135, 265, RED)):
+            d.ellipse((x, y, x + 24, y + 12), fill=c)
+            d.polygon([(x, y + 6), (x - 9, y), (x - 9, y + 12)], fill=c)
+    if "sofa" in items:
+        d.rounded_rectangle((250, 320, 520, 400), 20, fill="#2e8b57")
+        d.rounded_rectangle((235, 360, 535, 440), 18, fill="#257047")
+        d.line((385, 325, 385, 435), fill="#1c5636", width=4)
+    if "bed" in items:
+        d.rectangle((590, 330, 610, 470), fill="#4a3020")
+        d.rounded_rectangle((600, 380, 780, 455), 10, fill="#d65a6a")
+        d.rounded_rectangle((612, 365, 670, 400), 10, fill=WHITE)
+    if "computer" in items:
+        d.rectangle((40, 420, 200, 434), fill="#3d2716")
+        d.line((55, 434, 55, 490), fill="#3d2716", width=8)
+        d.line((185, 434, 185, 490), fill="#3d2716", width=8)
+        d.rounded_rectangle((75, 365, 160, 415), 5, fill=BLACK)
+        d.rectangle((81, 371, 154, 409), fill="#39d98a")
+        d.rectangle((110, 415, 126, 420), fill=BLACK)
+    if "gym" in items:
+        d.line((270, 470, 420, 470), fill="#c9ced4", width=8)
+        for x in (270, 290, 400, 420):
+            d.ellipse((x - 9, 448, x + 9, 492), fill=BLACK)
+    return png(image)
+
+
+def building(level: int, upgrades, big: bool) -> bytes:
+    """Здание бизнеса: этажи растут с уровнем, улучшения видны снаружи."""
+    image = Image.new("RGB", (W, 500), "#8fc7e8")
+    d = ImageDraw.Draw(image)
+    d.ellipse((60, 40, 140, 120), fill=GOLD)
+    d.rectangle((0, 430, W, 500), fill="#6f7a5a")
+    width = 340 if big else 260
+    x = (W - width) // 2
+    floors = min(level, 10)
+    top = 430 - 60 - floors * 32
+    d.rectangle((x, top, x + width, 430), fill="#b5654a" if not big else "#7d8aa0", outline=BLACK, width=3)
+    for floor in range(floors):
+        y = 430 - 90 - floor * 32
+        for i in range(x + 20, x + width - 30, 42):
+            d.rectangle((i, y, i + 24, y + 20), fill="#ffe9a3" if (i + floor) % 3 else "#dff4ff")
+    d.rectangle((W // 2 - 24, 378, W // 2 + 24, 430), fill="#4a3020")
+    d.polygon([(x - 14, top), (x + width + 14, top), (x + width - 20, top - 26), (x + 20, top - 26)], fill="#5b3a4a")
+    if "ads" in upgrades:
+        d.rectangle((x + width + 40, 250, x + width + 180, 330), fill=WHITE, outline=RED, width=6)
+        d.line((x + width + 110, 330, x + width + 110, 430), fill=BLACK, width=8)
+        suit(d, 1, x + width + 110, 290, 26)
+    if "staff" in upgrades:
+        for i, color in enumerate(("#c0392b", "#2980b9", "#27ae60")):
+            px = x - 130 + i * 40
+            d.ellipse((px, 370, px + 22, 392), fill="#f1c9a5")
+            d.rounded_rectangle((px - 3, 392, px + 25, 440), 8, fill=color)
+    if "equip" in upgrades:
+        d.rectangle((x + 40, top - 70, x + 70, top - 26), fill="#666f7a")
+        for k in range(3):
+            d.ellipse((x + 45 + k * 18, top - 100 - k * 14, x + 75 + k * 24, top - 74 - k * 12), fill="#e6e6e6")
+    if "guard" in upgrades:
+        px = W // 2 + 60
+        d.ellipse((px, 376, px + 22, 398), fill="#f1c9a5")
+        d.rounded_rectangle((px - 4, 398, px + 26, 446), 8, fill=BLACK)
+        d.rectangle((px - 2, 368, px + 24, 380), fill="#23395d")
+    if "manager" in upgrades:
+        d.rounded_rectangle((90, 440, 210, 480), 12, fill="#23395d")
+        for wx in (100, 176):
+            d.ellipse((wx, 468, wx + 26, 494), fill=BLACK)
+        d.rounded_rectangle((116, 420, 186, 446), 10, fill="#3f5f8f")
     return png(image)

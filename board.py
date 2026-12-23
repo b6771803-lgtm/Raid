@@ -76,3 +76,24 @@ async def resend(message, user_id: int, match: dict, view):
     match["state"]["photos"] = list(photos)
     match["state"].setdefault("msg", {})[str(user_id)] = sent.message_id
     await matches.save(match, touch=False)
+
+
+async def card(callback: CallbackQuery, text: str, markup, image: bytes | None = None, new: bool = False):
+    """Обновляет меню на месте; если меняется вид (текст ↔ картинка) или new — шлёт новое сообщение."""
+    message = callback.message
+    had_photo = bool(getattr(message, "photo", None))
+    if not new and had_photo == bool(image):
+        try:
+            if image:
+                await message.edit_media(_media(text, image), reply_markup=markup)
+            else:
+                await message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+            return
+        except TelegramBadRequest as error:
+            if "not modified" in str(error):
+                return
+    if image:
+        await message.answer_photo(BufferedInputFile(image, "card.png"), caption=text,
+                                   reply_markup=markup, parse_mode="HTML")
+    else:
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
