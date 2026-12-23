@@ -20,7 +20,9 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import business
 import clans
+import work
 import household
 import pvp
 from durak import router as durak_router
@@ -40,7 +42,8 @@ logger = logging.getLogger(__name__)
 bot = Bot(token=BOT_TOKEN)
 # Апдейты одного игрока обрабатываются по очереди: двойные нажатия не тратят деньги дважды
 dp = Dispatcher(events_isolation=SimpleEventIsolation())
-dp.include_routers(economy_router, games_router, durak_router, pvp.router, clans.router, household.router)
+dp.include_routers(economy_router, games_router, durak_router, pvp.router, clans.router, household.router,
+                   business.router, work.router)
 last_action = {}
 
 # ====================== СОСТОЯНИЯ ======================
@@ -359,23 +362,6 @@ VEHICLES = {
     "spaceship": {"name": "Корабль", "price": 8000000, "atk_bonus": 800},
 }
 
-BUSINESSES = {
-    "water": {"name": "Добыча воды", "price": 2000, "income": 28},
-    "scrap": {"name": "Металлолом", "price": 5000, "income": 65},
-    "farm": {"name": "Грибная ферма", "price": 9000, "income": 100},
-    "bar": {"name": "Бар «Радиация»", "price": 16000, "income": 170},
-    "workshop": {"name": "Мастерская", "price": 30000, "income": 300},
-    "clinic": {"name": "Подпольная клиника", "price": 45000, "income": 420},
-    "casino": {"name": "Казино", "price": 70000, "income": 650},
-    "factory": {"name": "Завод стимуляторов", "price": 130000, "income": 1100},
-    "arena": {"name": "Арена боёв", "price": 220000, "income": 1800},
-    "lab": {"name": "Секретная лаборатория", "price": 400000, "income": 3000},
-    "oil": {"name": "Нефтяная вышка", "price": 750000, "income": 5200},
-    "empire": {"name": "Торговая империя", "price": 1500000, "income": 10000},
-    "bank": {"name": "Банк Убежища", "price": 3000000, "income": 20000},
-    "spaceport": {"name": "Космопорт", "price": 7000000, "income": 45000},
-}
-
 CHILD_NAMES = ["Алекс", "Макс", "Саша", "Ника", "Лёня", "Кира", "Рома", "Вика", "Даня", "Мира", "Артём", "Соня", "Егор", "Алина", "Тимур", "Лина", "Марк", "Ева", "Лев", "Аня"]
 
 # ====================== БАЗА ДАННЫХ + МИГРАЦИЯ ======================
@@ -474,6 +460,8 @@ async def init_db():
                 pass  # колонка уже существует
         await init_interest(db)
         await household.init_household(db)
+        await business.init_business(db)
+        await work.init_work(db)
 
 async def get_user(user_id: int) -> Optional[dict]:
     async with aiosqlite.connect(DB_NAME) as db:
@@ -544,8 +532,8 @@ async def add_exp(user_id: int, amount: int):
         level += 1
         leveled = True
         house = HOUSES.get(u.get("house_level") or 0, HOUSES[0])
-        child_bonus_hp = 50 if u.get("child_grown") else 0
-        child_bonus_atk = 20 if u.get("child_grown") else 0
+        child_bonus_hp = 50 * (u.get("child_grown") or 0)
+        child_bonus_atk = 20 * (u.get("child_grown") or 0)
         await update_user(user_id,
             level=level,
             max_hp=130 + (level-1)*22 + house["hp_bonus"] + child_bonus_hp,
@@ -580,8 +568,7 @@ async def regenerate_energy(user_id: int):
 
 def get_player_attack(u: dict) -> int:
     base = 16 + (u.get("level", 1)-1)*5
-    if u.get("child_grown"):
-        base += 20
+    base += 20 * (u.get("child_grown") or 0)
     weapon_atk = 0
     if u.get("weapon") and u["weapon"] in SHOP:
         weapon_atk = SHOP[u["weapon"]].get("atk", 0)
@@ -595,6 +582,7 @@ def get_player_defense(u: dict) -> int:
         armor_def = SHOP[u["armor"]].get("def", 0)
     return base + armor_def
 
+work.game.update(regenerate=regenerate_energy, add_exp=add_exp)
 pvp.game.update(get_user=get_user, attack=get_player_attack, defense=get_player_defense)
 clans.game.update(get_user=get_user, attack=get_player_attack, defense=get_player_defense, admins=ADMIN_IDS)
 ADMIN_BUTTON = "🔧 Админ"
@@ -607,6 +595,7 @@ def main_kb(user_id: int = 0):
         [KeyboardButton(text="👑 Боссы"), KeyboardButton(text="🗡️ PvP")],
         [KeyboardButton(text="🏠 Дом"), KeyboardButton(text="🚗 Гараж")],
         [KeyboardButton(text="💼 Бизнес"), KeyboardButton(text="🛒 Магазин")],
+        [KeyboardButton(text=work.WORK_BUTTON)],
         [KeyboardButton(text=BANK_BUTTON), KeyboardButton(text=CASINO_BUTTON)],
         [KeyboardButton(text="💍 Семья"), KeyboardButton(text="🎒 Инвентарь")],
         [KeyboardButton(text="🗺️ Локации"), KeyboardButton(text="🎁 Ежедневка")],
@@ -704,8 +693,8 @@ async def profile(message: Message):
             p = await get_user(u["partner_id"])
             partner = p["name"] if p else "Неизвестно"
 
-        child = u.get("child_name") or "Нет"
-        grown = " (вырос!)" if u.get("child_grown") else ""
+        kids = await household.children(message.from_user.id)
+        child = ", ".join(f"{k['name']} ({k['age']})" for k in kids) or "нет"
 
         atk = get_player_attack(u)
         defense = get_player_defense(u)
@@ -718,7 +707,7 @@ async def profile(message: Message):
             f"💰 {u.get('gold', 0)}   🏦 {u.get('bank') or 0}   💎 {u.get('crystals', 0)}\n"
             f"🆔 <code>{u['user_id']}</code>\n\n"
             f"🔫 {w}\n🦺 {a}\n🏠 {h}\n🚗 {v}\n"
-            f"💍 Пара: {partner}\n👶 Ребёнок: {child}{grown}\n\n"
+            f"💍 Пара: {partner}\n👶 Дети: {child}\n\n"
             f"☠️ {u.get('kills', 0)} | 👑 {u.get('bosses_killed', 0)} | PvP: {u.get('pvp_wins', 0)}"
         )
         await message.answer(text, parse_mode="HTML")
@@ -944,33 +933,19 @@ async def family_menu(message: Message):
         pname = partner["name"] if partner else "Неизвестно"
         text += f"Супруг(а): <b>{pname}</b>\n"
 
-        if u.get("child_name"):
-            grown = " (вырос!)" if u.get("child_grown") else ""
-            text += (
-                f"\n👶 Ребёнок: <b>{u['child_name']}</b>{grown}\n"
-                f"Возраст: {u.get('child_age', 0)} дней\n"
-                f"Сытость: {u.get('child_hunger', 100)}/100\n"
-                f"Опыт: {u.get('child_exp', 0)}/100\n"
-            )
-            if u.get("child_tax_at") and not u.get("child_grown"):
-                text += f"🧾 Приёмный: налог {household.CHILD_TAX}💰 в сутки\n"
-            if not u.get("child_grown"):
-                builder.button(text="🍽 Покормить (50💰)", callback_data="feed_child")
-                builder.button(text="📚 Развить ребёнка", callback_data="train_child")
-                builder.button(text="🧸 Растить: школа, спорт, еда", callback_data="care")
-        else:
-            text += "\nДетей пока нет.\n"
-            builder.button(text="🔞 Попытаться завести ребёнка", callback_data="try_child")
+        builder.button(text="🔞 Попытаться завести ребёнка", callback_data="try_child")
         builder.button(text="💔 Развестись", callback_data="divorce_ask")
     else:
         text += "Ты пока не в браке.\nНажми кнопку и введи ID игрока."
         builder.button(text="💍 Сделать предложение", callback_data="start_marry")
-        if u.get("child_name"):
-            text += f"\n\n👶 Ребёнок: <b>{u['child_name']}</b>, возраст {u.get('child_age', 0)}"
-            if not u.get("child_grown"):
-                builder.button(text="🧸 Растить ребёнка", callback_data="care")
 
-    if not u.get("child_name"):
+    kids = await household.children(message.from_user.id)
+    text += f"\n\n👶 Детей: {len(kids)}/{household.MAX_CHILDREN}"
+    for kid in kids:
+        text += f"\n• {kid['name']} — {kid['age']} лет, {household.stage(kid['age'])}"
+    if kids:
+        builder.button(text="👨‍👩‍👧 Растить детей", callback_data="kids")
+    if len(kids) < household.MAX_CHILDREN:
         builder.button(text="🏚 Детдом", callback_data="orphanage")
 
     builder.adjust(1)
@@ -1060,8 +1035,10 @@ async def divorce_ask(callback: CallbackQuery):
         [InlineKeyboardButton(text="Отмена", callback_data="divorce_no")]
     ])
     warning = ""
-    if u.get("child_name") and not u.get("child_grown") and not u.get("child_solo"):
-        warning = f"\n\nРебёнок {u['child_name']} ещё не вырос и пропадёт у обоих."
+    lost = [k["name"] for k in await household.children(callback.from_user.id)
+            if k["age"] < household.GROWN_AGE and u["partner_id"] in household.parents(k)]
+    if lost:
+        warning = f"\n\nОбщие дети младше {household.GROWN_AGE} лет пропадут у обоих: {', '.join(lost)}."
     await callback.message.edit_text(f"Точно развестись?{warning}", reply_markup=kb)
     await callback.answer()
 
@@ -1074,13 +1051,9 @@ async def divorce_yes(callback: CallbackQuery):
         return await callback.answer("Этот брак уже расторгнут", show_alert=True)
     async with aiosqlite.connect(DB_NAME) as db:
         for uid, other in ((me_id, partner_id), (partner_id, me_id)):
-            # Невыросший ребёнок пропадает, выросший остаётся вместе с бонусом
-            await db.execute("""
-                UPDATE users SET child_name=NULL, child_age=0, child_hunger=100, child_exp=0, child_tax_at=NULL
-                WHERE user_id=? AND partner_id=? AND COALESCE(child_grown, 0)=0 AND COALESCE(child_solo, 0)=0
-            """, (uid, other))
             await db.execute("UPDATE users SET partner_id=NULL WHERE user_id=? AND partner_id=?", (uid, other))
         await db.commit()
+    await household.divorce(me_id, partner_id)
     await callback.message.edit_text("💔 Вы развелись.")
     try:
         await bot.send_message(partner_id, f"💔 {u.get('name')} разводится с тобой. Брак расторгнут.")
@@ -1098,11 +1071,9 @@ async def try_child(callback: CallbackQuery):
     u = await get_user(callback.from_user.id)
     if not u.get("partner_id"):
         return await callback.answer("Сначала поженитесь", show_alert=True)
-    if u.get("child_name"):
-        return await callback.answer("У вас уже есть ребёнок", show_alert=True)
-    partner = await get_user(u["partner_id"])
-    if partner and partner.get("child_name"):
-        return await callback.answer("У супруга уже есть ребёнок", show_alert=True)
+    kids = await household.children(callback.from_user.id)
+    if len(kids) >= household.MAX_CHILDREN:
+        return await callback.answer(f"Больше {household.MAX_CHILDREN} детей не потянуть", show_alert=True)
 
     if u.get("last_sex"):
         try:
@@ -1118,10 +1089,8 @@ async def try_child(callback: CallbackQuery):
     await update_user(u["partner_id"], last_sex=now)
 
     if random.random() < 0.45:
-        child_name = random.choice(CHILD_NAMES)
-        await update_user(callback.from_user.id, child_name=child_name, child_age=0, child_hunger=100, child_exp=0, child_grown=0, child_solo=0, child_tax_at=None)
-        await update_user(u["partner_id"], child_name=child_name, child_age=0, child_hunger=100, child_exp=0, child_grown=0, child_solo=0, child_tax_at=None)
-
+        child_name = random.choice([n for n in CHILD_NAMES if n not in {k["name"] for k in kids}])
+        await household.add_child(callback.from_user.id, u["partner_id"], child_name)
         await callback.message.edit_text(
             f"👶 <b>Получилось!</b>\n\nУ вас родился ребёнок: <b>{child_name}</b>",
             parse_mode="HTML"
@@ -1132,28 +1101,6 @@ async def try_child(callback: CallbackQuery):
             pass
     else:
         await callback.answer("Не вышло... Попробуйте позже", show_alert=True)
-
-@dp.callback_query(F.data == "feed_child")
-async def feed_child(callback: CallbackQuery):
-    u = await get_user(callback.from_user.id)
-    if not u.get("child_name") or u.get("child_grown"):
-        return await callback.answer("Нечего кормить")
-    if not await take_gold(callback.from_user.id, 50):
-        return await callback.answer("Нужно 50 золота", show_alert=True)
-    await callback.answer(await household.raise_child(callback.from_user.id, 0, 40), show_alert=True)
-
-@dp.callback_query(F.data == "train_child")
-async def train_child(callback: CallbackQuery):
-    u = await get_user(callback.from_user.id)
-    if not u.get("child_name") or u.get("child_grown"):
-        return await callback.answer("Нечего развивать")
-    if (u.get("child_hunger") or 0) < 25:
-        return await callback.answer("Ребёнок голоден", show_alert=True)
-
-    exp_gain = random.randint(12, 22)
-    result = await household.raise_child(callback.from_user.id, exp_gain, -15)
-    await callback.message.answer(f"📚 +{exp_gain} опыта\n{result}")
-    await callback.answer("Готово")
 
 # ====================== ДОМ / ГАРАЖ / БИЗНЕС ======================
 
@@ -1224,75 +1171,6 @@ async def buy_vehicle(callback: CallbackQuery):
         return await callback.answer("Мало золота!", show_alert=True)
     await update_user(callback.from_user.id, gold=u["gold"] - v["price"], vehicle=vid)
     await callback.answer(f"Куплено: {v['name']}")
-
-@dp.message(F.text == "💼 Бизнес")
-async def business(message: Message):
-    u = await get_user(message.from_user.id)
-    async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT business_id FROM user_businesses WHERE user_id=?", (u["user_id"],)) as cur:
-            owned = [r[0] for r in await cur.fetchall()]
-    total = sum(BUSINESSES[b]["income"] for b in owned if b in BUSINESSES)
-    text = "💼 <b>Бизнес</b>\n\n"
-    for bid in owned:
-        if bid in BUSINESSES:
-            text += f"• {BUSINESSES[bid]['name']} (+{BUSINESSES[bid]['income']}/час)\n"
-    text += f"\nДоход: <b>{total}💰/час</b>\n"
-
-    last_str = u.get("last_business")
-    hours = 0
-    if last_str:
-        try:
-            last = datetime.fromisoformat(last_str)
-            hours = max(0, int((datetime.now() - last).total_seconds() // 3600))
-        except:
-            pass
-
-    b = InlineKeyboardBuilder()
-    if hours > 0 and total > 0:
-        text += f"Можно собрать: <b>{hours * total}💰</b>\n"
-        b.button(text=f"💰 Собрать {hours * total}", callback_data="collect_b")
-    for bid, bus in BUSINESSES.items():
-        if bid not in owned:
-            b.button(text=f"{bus['name']} ({bus['price']}💰)", callback_data=f"buyb_{bid}")
-    b.adjust(1)
-    await message.answer(text, reply_markup=b.as_markup(), parse_mode="HTML")
-
-@dp.callback_query(F.data == "collect_b")
-async def collect_b(callback: CallbackQuery):
-    u = await get_user(callback.from_user.id)
-    async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT business_id FROM user_businesses WHERE user_id=?", (u["user_id"],)) as cur:
-            owned = [r[0] for r in await cur.fetchall()]
-    total = sum(BUSINESSES[b]["income"] for b in owned if b in BUSINESSES)
-    last_str = u.get("last_business")
-    hours = 0
-    if last_str:
-        try:
-            last = datetime.fromisoformat(last_str)
-            hours = int((datetime.now() - last).total_seconds() // 3600)
-        except:
-            pass
-    if hours < 1 or total == 0:
-        return await callback.answer("Нечего собирать")
-    earned = hours * total
-    await update_user(callback.from_user.id, gold=(u.get("gold") or 0) + earned, last_business=datetime.now().isoformat())
-    await callback.answer(f"+{earned}💰")
-    await callback.message.edit_text(f"✅ Собрано <b>{earned}💰</b>", parse_mode="HTML")
-
-@dp.callback_query(F.data.startswith("buyb_"))
-async def buy_b(callback: CallbackQuery):
-    bid = callback.data[5:]
-    bus = BUSINESSES.get(bid)
-    if not bus:
-        return await callback.answer("Ошибка")
-    u = await get_user(callback.from_user.id)
-    if (u.get("gold") or 0) < bus["price"]:
-        return await callback.answer("Мало золота!", show_alert=True)
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("INSERT OR IGNORE INTO user_businesses (user_id, business_id) VALUES (?, ?)", (u["user_id"], bid))
-        await db.commit()
-    await update_user(callback.from_user.id, gold=u["gold"] - bus["price"])
-    await callback.answer(f"Куплен: {bus['name']}")
 
 # ====================== МАГАЗИН ======================
 
@@ -1472,14 +1350,15 @@ async def help_cmd(message: Message):
         "• 🗺️ 8 локаций\n"
         "• 🏠 Дом (до 11 уровня)\n"
         "• 🚗 Машины\n"
-        "• 💼 Бизнес (пассивный доход)\n"
+        "• 💼 Бизнес: уровни, улучшения и акции\n"
+        "• 🔨 Работа: смены, звания и повышения\n"
         "• 🛒 Магазин по разделам\n"
-        "• 🗡️ PvP: пошаговые дуэли\n"
-        "• 💍 Семья + ребёнок, детдом, развод\n"
+        "• 🗡️ PvP: дуэли на ставки, ярость и рейтинг\n"
+        "• 💍 Семья: до 5 детей, детдом, профессии детей\n"
         "• 🛋 Мебель и техника в доме\n"
         "• 🏦 Банк: депозит, снятие, переводы\n"
         "• 🎰 Казино: рулетка, мины, блэкджек, орёл и решка\n"
-        "• 🂡 Дурак: с людьми или ботами, до 12 мест\n"
+        "• 🂡 Дурак подкидной и переводной, с людьми или ботами\n"
         "• 🛡️ Кланы, территории и войны кланов\n\n"
         f"Рефка:\n<code>https://t.me/{me.username}?start={message.from_user.id}</code>"
     )
@@ -1535,8 +1414,8 @@ async def set_level(message: Message):
         if not u:
             return await message.answer("Игрок не найден")
         house = HOUSES.get(u.get("house_level") or 0, HOUSES[0])
-        child_bonus_hp = 50 if u.get("child_grown") else 0
-        child_bonus_atk = 20 if u.get("child_grown") else 0
+        child_bonus_hp = 50 * (u.get("child_grown") or 0)
+        child_bonus_atk = 20 * (u.get("child_grown") or 0)
         await update_user(uid,
             level=level,
             exp=0,
